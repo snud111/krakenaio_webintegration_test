@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>digispherical.network</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    width: 100%;
+    overflow: hidden;
+    background: rgb(0, 0, 0);
+    color: #fff;
+    font-family: Consolas, "Lucida Console", monospace;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    image-rendering: pixelated;
+    image-rendering: -moz-crisp-edges;
+    image-rendering: crisp-edges;
+    cursor: grab;
+    touch-action: none;
+  }
+  canvas.dragging { cursor: grabbing; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  const BASE_FONT_SCALE = 1.28;
+  const GRID_WIDTH = 34;
+  const GRID_HEIGHT = 18;
+  const GLOBE_SCALE = 0.54;
+  const SPHERE_TILT = Math.PI / 6;
+  const CHAR_REFRESH_PROB = 0.00361;
+  const GLITCH_SPAWN_RATE = 0.02312;
+  const MAX_BURST_SCALE = 0.28;
+  const SCALE_DAMPING = 3.8;
+  const SPEED_SCALE_MAX = 0.22;
+  const FLOAT_AMPLITUDE = 7.5;
+  const FRICTION_SPIN = 0.912;
+  const FRICTION_TILT = 0.908;
+  const MAX_SPIN = 3.9;
+  const MAX_TILT = Math.PI / 2;
+  const IDLE_SPIN_ACCEL = 0.025;
+  const DEFAULT_GLITCH = 0.28;
+  const BURST_INITIAL = 0.18;
+  const BURST_DECAY = 1.7;
+  const MIN_DEPTH_ALPHA = 0.55;
+  const JITTER_AMOUNT = 1.8;
+  const GLITCH_PALETTE = ['~','?','¥','<','>','/','\\','|','^','•','≡','≠','§','¤'];
+
+  const CHAR_POOL = (() => {
+    const base = [];
+    for (let i = 0x21; i <= 0x7E; i++) base.push(String.fromCharCode(i));
+    for (let i = 0xA1; i <= 0xFF; i++) base.push(String.fromCharCode(i));
+    for (let i = 0x2500; i <= 0x257F; i++) base.push(String.fromCharCode(i));
+    const out = [];
+    for (let n = 0; n < 10; n++) for (const c of base) out.push(c);
+    return out;
+  })();
+  const pickChar = () => CHAR_POOL[(Math.random() * CHAR_POOL.length) | 0];
+  const pickGlitch = () => GLITCH_PALETTE[(Math.random() * GLITCH_PALETTE.length) | 0];
+
+  const grid = [];
+  for (let y = 0; y < GRID_HEIGHT; y++) {
+    const row = [];
+    for (let x = 0; x < GRID_WIDTH; x++) row.push(pickChar());
+    grid.push(row);
+  }
+
+  const initialSpin = (Math.random() - 0.5) * 1.26 + 0.06;
+  const initialDir = Math.sign(initialSpin) || 1;
+  let spin = initialSpin;
+  let tilt = 0;
+  let rotY = 0;
+  let rotX = 0;
+  let burstScale = 0;
+  let scaleCurrent = 1.0;
+  let warpRemaining = 0;
+  let nextWarpIn = 50 + Math.random() * 20;
+  let lastTime = performance.now();
+
+  let dragging = false;
+  let lastPointer = null;
+  let pointerVel = { x: 0, y: 0 };
+  let pointerLastMoveTime = 0;
+
+  function resize() {
+    canvas.width = window.innerWidth;
+    canvas.height = window.innerHeight;
+    ctx.imageSmoothingEnabled = false;
+  }
+  resize();
+  window.addEventListener('resize', resize);
+
+  canvas.addEventListener('pointerdown', (e) => {
+    dragging = true;
+    canvas.classList.add('dragging');
+    canvas.setPointerCapture(e.pointerId);
+    lastPointer = { x: e.clientX, y: e.clientY };
+    pointerVel = { x: 0, y: 0 };
+    pointerLastMoveTime = performance.now();
+  });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    const now = performance.now();
+    const dt = Math.max(0.001, (now - pointerLastMoveTime) / 1000);
+    pointerLastMoveTime = now;
+    const dx = e.clientX - lastPointer.x;
+    const dy = e.clientY - lastPointer.y;
+    lastPointer = { x: e.clientX, y: e.clientY };
+    rotY += dx * 0.012;
+    rotX += dy * 0.010;
+    rotX = Math.max(-MAX_TILT, Math.min(MAX_TILT, rotX));
+    pointerVel = { x: dx / dt, y: dy / dt };
+    const speed = Math.hypot(dx, dy);
+    burstScale = Math.min(MAX_BURST_SCALE, burstScale + speed * 0.0018);
+  });
+
+  function endDrag(e) {
+    if (!dragging) return;
+    dragging = false;
+    canvas.classList.remove('dragging');
+    if (e && canvas.hasPointerCapture && canvas.hasPointerCapture(e.pointerId)) {
+      canvas.releasePointerCapture(e.pointerId);
+    }
+    spin += pointerVel.x * 0.006;
+    tilt += pointerVel.y * 0.005;
+    spin = Math.max(-MAX_SPIN, Math.min(MAX_SPIN, spin));
+    tilt = Math.max(-MAX_TILT, Math.min(MAX_TILT, tilt));
+    const releaseSpeed = Math.hypot(pointerVel.x, pointerVel.y);
+    burstScale = Math.min(MAX_BURST_SCALE, burstScale + BURST_INITIAL + releaseSpeed * 0.00012);
+    pointerVel = { x: 0, y: 0 };
+  }
+  canvas.addEventListener('pointerup', endDrag);
+  canvas.addEventListener('pointercancel', endDrag);
+
+  function drawBackgroundGlitch(now, warpActive) {
+    const spawnMul = warpActive ? 6 : 1;
+    if (Math.random() < GLITCH_SPAWN_RATE * spawnMul) {
+      const bw = 40 + Math.random() * 120;
+      const bh = 14 + Math.random() * 28;
+      const bx = Math.random() * canvas.width;
+      const by = Math.random() * canvas.height;
+      ctx.fillStyle = `rgba(255,255,255,${0.04 + Math.random() * 0.08})`;
+      ctx.fillRect(bx, by, bw, bh);
+    }
+    if (warpActive) {
+      const lines = 2 + ((Math.random() * 5) | 0);
+      for (let i = 0; i < lines; i++) {
+        const ly = Math.random() * canvas.height;
+        ctx.fillStyle = `rgba(255,255,255,${0.08 + Math.random() * 0.18})`;
+        ctx.fillRect(0, ly, canvas.width, 1 + Math.random() * 2);
+      }
+      if (Math.random() < 0.4) {
+        ctx.fillStyle = `rgba(255,255,255,${0.04 + Math.random() * 0.10})`;
+        const bw = 100 + Math.random() * 320;
+        const bh = 30 + Math.random() * 100;
+        ctx.fillRect(Math.random() * canvas.width, Math.random() * canvas.height, bw, bh);
+      }
+    } else if (Math.random() < 0.012) {
+      const ly = Math.random() * canvas.height;
+      ctx.fillStyle = `rgba(255,255,255,${0.05 + Math.random() * 0.08})`;
+      ctx.fillRect(0, ly, canvas.width, 1);
+    }
+  }
+
+  function drawSphere(now, speedMag, warpActive) {
+    const w = canvas.width, h = canvas.height;
+    const cx = w / 2, cy = h / 2;
+    const baseRadius = Math.min(w, h) * GLOBE_SCALE * 0.5;
+    const radius = baseRadius * scaleCurrent;
+    const fontSize = Math.max(10, Math.min(w, h) / 42 * BASE_FONT_SCALE);
+    ctx.font = `${fontSize}px Consolas, "Lucida Console", monospace`;
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'center';
+
+    const cosY = Math.cos(rotY), sinY = Math.sin(rotY);
+    const tiltAngle = rotX + SPHERE_TILT;
+    const cosX = Math.cos(tiltAngle), sinX = Math.sin(tiltAngle);
+    const pulse = 0.08 * Math.sin(now / 220) + 0.92;
+
+    let dupCount = 0;
+    const MAX_DUPES = 2;
+    const seen = new Set();
+
+    const baseGlitch = warpActive ? (0.24 + Math.random() * 0.38) : 0.06;
+    const edgeGlitchProb = baseGlitch + 0.18 * speedMag;
+
+    for (let j = 0; j < GRID_HEIGHT; j++) {
+      const lat = (j / (GRID_HEIGHT - 1) - 0.5) * Math.PI;
+      const cosLat = Math.cos(lat);
+      const sinLat = Math.sin(lat);
+      for (let i = 0; i < GRID_WIDTH; i++) {
+        const lon = (i / GRID_WIDTH) * 2 * Math.PI;
+        const px = cosLat * Math.sin(lon);
+        const py = sinLat;
+        const pz = cosLat * Math.cos(lon);
+
+        const x1 = px * cosY + pz * sinY;
+        const z1 = -px * sinY + pz * cosY;
+        const y2 = py * cosX - z1 * sinX;
+        const z2 = py * sinX + z1 * cosX;
+
+        if (z2 < 0) continue;
+
+        const sx = cx + x1 * radius;
+        const sy = cy + y2 * radius;
+
+        const flo = Math.sin(now / 540 + i * 0.71 + j * 0.53) * (FLOAT_AMPLITUDE * 0.18) +
+                    Math.cos(now / 720 + i * 0.41 - j * 0.29) * (FLOAT_AMPLITUDE * 0.12);
+        const jx = (Math.random() - 0.5) * 2 * JITTER_AMOUNT;
+        const jy = (Math.random() - 0.5) * 2 * JITTER_AMOUNT;
+
+        const depth = z2;
+        const alpha = (MIN_DEPTH_ALPHA + (1 - MIN_DEPTH_ALPHA) * depth) * pulse;
+
+        let ch = grid[j][i];
+
+        const edgeFactor = 1 - depth;
+        if (Math.random() < edgeGlitchProb * edgeFactor) {
+          if (dupCount < MAX_DUPES) {
+            ch = pickGlitch();
+            dupCount++;
+          }
+        } else if (warpActive && Math.random() < 0.10) {
+          ch = pickGlitch();
+        }
+
+        if (depth > 0.85) {
+          const idx = ((CHAR_POOL.length * (0.2 + depth * 0.5)) | 0) % CHAR_POOL.length;
+          if (Math.random() < 0.02) ch = CHAR_POOL[idx];
+        }
+
+        if (seen.has(ch)) {
+          if (dupCount >= MAX_DUPES) ch = grid[j][i];
+        } else {
+          seen.add(ch);
+        }
+
+        ctx.fillStyle = `rgba(255,255,255,${alpha})`;
+        ctx.fillText(ch, sx + jx, sy + jy + flo);
+      }
+    }
+  }
+
+  function drawTitle(now, warpActive) {
+    const shakeX = (Math.random() - 0.5) * 4;
+    const shakeY = (Math.random() - 0.5) * 4;
+    const baseY = canvas.height - 36;
+    ctx.font = '24px Consolas, "Lucida Console", monospace';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillStyle = 'rgba(255,255,255,0.16)';
+    ctx.fillText('digispherical.network', 24 + shakeX + 1, baseY + shakeY + 1);
+    ctx.fillStyle = `rgba(255,255,255,${warpActive ? 0.42 : 0.26})`;
+    ctx.fillText('digispherical.network', 24 + shakeX, baseY + shakeY);
+    if (Math.random() < 0.06 || warpActive) {
+      ctx.fillStyle = 'rgba(255,255,255,0.05)';
+      ctx.fillRect(0, baseY + shakeY - 8 + (Math.random() * 14 - 7), canvas.width, 1);
+    }
+  }
+
+  function tick(now) {
+    const dt = Math.min(0.05, (now - lastTime) / 1000);
+    lastTime = now;
+
+    if (!dragging) {
+      const fSpin = Math.pow(FRICTION_SPIN, dt * 60);
+      const fTilt = Math.pow(FRICTION_TILT, dt * 60);
+      spin *= fSpin;
+      tilt *= fTilt;
+      if (Math.abs(spin) < 0.4) {
+        spin += IDLE_SPIN_ACCEL * dt * initialDir;
+      }
+    }
+
+    spin = Math.max(-MAX_SPIN, Math.min(MAX_SPIN, spin));
+    tilt = Math.max(-MAX_TILT, Math.min(MAX_TILT, tilt));
+
+    if (!dragging) {
+      rotY += spin * dt;
+      rotX += tilt * dt;
+      rotX = Math.max(-MAX_TILT, Math.min(MAX_TILT, rotX));
+    }
+
+    burstScale = Math.max(0, burstScale - BURST_DECAY * dt);
+
+    const speedMag = Math.min(1, (Math.abs(spin) + Math.abs(tilt)) / MAX_SPIN);
+    const targetScale = 1.0 + Math.min(MAX_BURST_SCALE, burstScale + speedMag * SPEED_SCALE_MAX);
+    scaleCurrent += (targetScale - scaleCurrent) * Math.min(1, SCALE_DAMPING * dt);
+
+    nextWarpIn -= dt;
+    if (nextWarpIn <= 0) {
+      warpRemaining = 0.16 + Math.random() * 0.12;
+      nextWarpIn = 50 + Math.random() * 20;
+    }
+    warpRemaining = Math.max(0, warpRemaining - dt);
+    const warpActive = warpRemaining > 0;
+
+    for (let y = 0; y < GRID_HEIGHT; y++) {
+      const row = grid[y];
+      for (let x = 0; x < GRID_WIDTH; x++) {
+        if (Math.random() < CHAR_REFRESH_PROB) row[x] = pickChar();
+      }
+    }
+
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    drawBackgroundGlitch(now, warpActive);
+    drawSphere(now, speedMag, warpActive);
+    drawTitle(now, warpActive);
+
+    requestAnimationFrame(tick);
+  }
+
+  requestAnimationFrame((t) => { lastTime = t; tick(t); });
+})();
+</script>
+</body>
+</html>
